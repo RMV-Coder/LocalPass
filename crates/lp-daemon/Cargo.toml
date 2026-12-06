@@ -75,7 +75,7 @@ ssh-key = { version = "0.6", default-features = false, features = [
 # --- already in the tree via ssh-key; naming them just lets us call their APIs. ---
 ssh-encoding = "0.2"
 signature = "2"
-rsa = { version = "0.9", default-features = false }
+rsa = { version = "0.10", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 # --- Windows named-pipe transport + access control. Feature flags are the
