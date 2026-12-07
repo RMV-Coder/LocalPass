@@ -175,20 +175,13 @@ not the MVP default (PRD §5.2; vault-format.md §9).
 
 ## Known dependency advisories
 
-Supply-chain scanning (`cargo deny`, run in CI) is clean except for three
-documented, accepted advisories on transitive dependencies (rationale recorded
-in [`deny.toml`](deny.toml)):
+CI checks both Rust dependency graphs with cargo-deny. The core policy records
+the following exceptions.
 
-- **RUSTSEC-2023-0071 (`rsa` — "Marvin" timing side-channel).** The `rsa` crate
-  has a non-constant-time implementation whose timing leaks key bits *during
-  decryption* over a network (a padding-oracle vector). LocalPass pulls `rsa`
-  only via `ssh-key` and uses it **only to sign** with a user's RSA SSH key in
-  the local SSH agent — it performs **no RSA decryption anywhere**, and signing
-  runs over a same-user-only local pipe on a client-chosen hash, not on
-  attacker-supplied ciphertext exposed to a network observer. The advisory's
-  vector therefore does not apply. **Mitigation: prefer Ed25519 SSH keys** (the
-  recommended default); RSA exists for interoperability. A tracked follow-up
-  will feature-gate RSA so the default build omits the `rsa` crate entirely.
+- **RUSTSEC-2026-0620 (curve25519-dalek).** The locked 4.1.3 implementation
+  selects the affected AVX-512 backend only on nightly. Release and MSRV
+  builds use stable Rust. Reassess this exception on toolchain, backend or
+  dependency changes. The SSH stack uses the patched 5.1 series.
 - **RUSTSEC-2026-0173 (`proc-macro-error2` — unmaintained).** A compile-time
   proc-macro pulled transitively by `age`'s error-message localization. It ships
   no runtime code and is an "unmaintained" notice, not a vulnerability; it will
@@ -203,7 +196,7 @@ in [`deny.toml`](deny.toml)):
 The desktop GUI is a separate cargo workspace, scanned in the same CI job
 against its own
 [`apps/desktop/src-tauri/deny.toml`](apps/desktop/src-tauri/deny.toml). Beyond
-RUSTSEC-2023-0071 above, which it inherits through `lp-daemon`, it accepts
+the curve25519-dalek exception above, it accepts
 only "unmaintained" notices from Tauri's own dependency tree, none of them a
 vulnerability:
 
@@ -230,6 +223,15 @@ signed `.msi`/`.exe` installers directly), so the `zip` crate and its
 extraction advisories are not in the desktop build at all.
 
 ---
+
+## Post-quantum status
+
+Vault records use symmetric XChaCha20-Poly1305. Recipient sealing uses
+X25519, nearby synchronization uses classical Noise XX, and device proofs
+use Ed25519. Recorded key exchanges may expose transported secrets to a
+future cryptographically capable quantum computer. Updating the SSH RSA
+implementation does not change these properties. Migration is tracked in
+[issue #71](https://github.com/RMV-Coder/LocalPass/issues/71).
 
 ## External audit status
 

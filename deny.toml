@@ -11,24 +11,10 @@ all-features = true
 version = 2
 yanked = "deny"
 ignore = [
-    # RUSTSEC-2023-0071 — "Marvin Attack": a non-constant-time RSA
-    # implementation in the `rsa` crate leaks key bits through *decryption*
-    # timing observable over a network (a PKCS#1 v1.5 padding oracle on
-    # attacker-supplied ciphertexts). No fixed release exists yet.
-    #
-    # Why this does not apply to LocalPass: `rsa` is pulled in ONLY via
-    # `ssh-key`, and is used ONLY to SIGN with a user's RSA SSH key inside the
-    # local SSH agent (crates/lp-daemon/src/sshagent/keys.rs) — we perform no
-    # RSA decryption anywhere (verified: no `.decrypt`/OAEP/PKCS1v15Encrypt in
-    # the tree). The signing operation runs over a same-user-only IPC pipe on
-    # the user's own machine and is not exposed to a remote network observer,
-    # and it operates on a client-chosen hash, not attacker-supplied
-    # ciphertext — so the Marvin decryption-oracle vector is absent.
-    #
-    # Mitigation posture (see SECURITY.md): Ed25519 is the recommended SSH key
-    # type; RSA support exists for interop. Tracked follow-up: feature-gate RSA
-    # so the default build omits the `rsa` crate entirely.
-    "RUSTSEC-2023-0071",
+    # curve25519-dalek 4.1.3 requires nightly for its affected AVX-512 backend.
+    # LocalPass release and MSRV builds use stable Rust. Reassess on changes
+    # to the toolchain, build flags, or the locked 4.x version.
+    "RUSTSEC-2026-0620",
     # RUSTSEC-2026-0173 — `proc-macro-error2` is unmaintained (an
     # unmaintained-crate advisory, NOT a vulnerability). It is a compile-time
     # proc-macro pulled transitively by `age` → `i18n-embed-fl` (age's error-

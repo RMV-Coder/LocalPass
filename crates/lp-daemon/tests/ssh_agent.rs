@@ -15,9 +15,7 @@
 //! `LOCALPASS_SSH_AGENT_PIPE` / `LOCALPASS_SSH_AGENT_SOCK` override the listener
 //! honors), so nothing on the machine can interfere. The test also:
 //!   - holds [`AGENT_LOCK`] for its whole body, since the endpoint override and the
-//!     `USERNAME`/`USER` env `Client::connect` reads are process-global, and
-//!   - **skips gracefully** if the (now isolated) endpoint still cannot be bound —
-//!     a last-resort guard, not the common path it once was.
+//!     `USERNAME`/`USER` env `Client::connect` reads are process-global,.
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -61,7 +59,7 @@ fn set_isolated_agent_endpoint(tag: &str) {
     }
 }
 
-/// Create a test account with two ed25519 ssh_key items and a Secret Key file, so
+/// Create a test account with two ssh_key items and a Secret Key file, so
 /// the daemon can unlock and serve them. Returns the tempdir (kept alive) and the
 /// list of `(title, public_blob)` for assertions.
 fn make_profile_with_keys() -> (tempfile::TempDir, Vec<(String, Vec<u8>)>) {
@@ -81,8 +79,11 @@ fn make_profile_with_keys() -> (tempfile::TempDir, Vec<(String, Vec<u8>)>) {
     let vid = session.create_vault("personal").unwrap();
     let vault = session.open_vault(vid).unwrap();
     let mut blobs = Vec::new();
-    for title in ["laptop key", "server key"] {
-        let key = keys::generate(GenAlgorithm::Ed25519, title).unwrap();
+    for (title, algo) in [
+        ("laptop key", GenAlgorithm::Ed25519),
+        ("server key", GenAlgorithm::Rsa4096),
+    ] {
+        let key = keys::generate(algo, title).unwrap();
         // Derive the public blob for later matching.
         let parsed = keys::parse_private_key(&key.private_pem, title).unwrap();
         blobs.push((title.to_string(), parsed.public_blob().unwrap()));
@@ -173,19 +174,7 @@ fn agent_lists_and_signs_and_locks() {
         "daemon did not come up"
     );
 
-    // If the agent endpoint could not be bound (e.g. Microsoft's ssh-agent owns
-    // the Windows pipe), skip gracefully — this is environmental, not a bug.
-    let mut agent_conn = match listener::connect() {
-        Ok(c) => c,
-        Err(_) => {
-            eprintln!(
-                "SKIP: SSH agent endpoint not available (likely owned by another agent); \
-                 stop it to run this test end to end."
-            );
-            shutdown(&username, running);
-            return;
-        }
-    };
+    let mut agent_conn = listener::connect().expect("connect to isolated SSH agent");
 
     // 1) While LOCKED: identities list is empty, sign fails.
     let ids = request_identities(&mut agent_conn);
@@ -230,30 +219,62 @@ fn agent_lists_and_signs_and_locks() {
         assert!(blobs.iter().any(|(_, b)| b == blob), "served blob is known");
     }
 
-    // 4) SIGN_REQUEST against the first key; verify the signature.
-    let target_blob = ids[0].0.clone();
+    // OpenSSH verifies each hash choice against the public key served by the daemon.
+    let target_blob = &blobs
+        .iter()
+        .find(|(title, _)| title == "server key")
+        .unwrap()
+        .1;
     let data = b"the SSH transport session data to sign";
-    {
+    let namespace = "localpass-test";
+    let signed_data =
+        ssh_key::SshSig::signed_data(namespace, ssh_key::HashAlg::Sha256, data).unwrap();
+    let signers = tmp.path().join("allowed_signers");
+    let key_data = decode_public_blob(target_blob);
+    let public = ssh_key::PublicKey::new(key_data.clone(), "")
+        .to_openssh()
+        .unwrap();
+    std::fs::write(&signers, format!("tester {public}\n")).unwrap();
+    let msg = tmp.path().join("challenge");
+    std::fs::write(&msg, data).unwrap();
+    for (flags, hash) in [
+        (agent::SSH_AGENT_RSA_SHA2_256, ssh_key::HashAlg::Sha256),
+        (agent::SSH_AGENT_RSA_SHA2_512, ssh_key::HashAlg::Sha512),
+    ] {
         let mut payload = Vec::new();
-        agent::write_string(&mut payload, &target_blob).unwrap();
-        agent::write_string(&mut payload, data).unwrap();
-        payload.extend_from_slice(&0u32.to_be_bytes());
+        agent::write_string(&mut payload, target_blob).unwrap();
+        agent::write_string(&mut payload, &signed_data).unwrap();
+        payload.extend_from_slice(&flags.to_be_bytes());
         agent::write_message(&mut agent_conn, agent::SSH_AGENTC_SIGN_REQUEST, &payload).unwrap();
-        let (ty, resp_payload) = read_agent(&mut agent_conn);
-        assert_eq!(ty, agent::SSH_AGENT_SIGN_RESPONSE, "sign response");
-        let mut pc = std::io::Cursor::new(resp_payload);
-        let sig_blob = agent::read_string(&mut pc).unwrap();
-
-        // Verify: decode the signature and check it against the public key blob.
-        use signature::Verifier;
+        let (ty, reply) = read_agent(&mut agent_conn);
+        assert_eq!(ty, agent::SSH_AGENT_SIGN_RESPONSE);
+        let sig_blob = agent::read_string(&mut std::io::Cursor::new(reply)).unwrap();
         let sig = ssh_key::Signature::try_from(sig_blob.as_slice()).unwrap();
-        // Reconstruct the public key from the served blob via ssh-encoding.
-        let key_data = decode_public_blob(&target_blob);
-        key_data
-            .verify(data, &sig)
-            .expect("agent signature verifies");
+        assert_eq!(
+            sig.algorithm(),
+            ssh_key::Algorithm::Rsa { hash: Some(hash) }
+        );
+        let armored =
+            ssh_key::SshSig::new(key_data.clone(), namespace, ssh_key::HashAlg::Sha256, sig)
+                .unwrap()
+                .to_pem(ssh_key::LineEnding::LF)
+                .unwrap();
+        let signature_file = tmp.path().join("challenge.sig");
+        std::fs::write(&signature_file, armored).unwrap();
+        let output = std::process::Command::new("ssh-keygen")
+            .args(["-Y", "verify", "-I", "tester", "-n", namespace, "-f"])
+            .arg(&signers)
+            .arg("-s")
+            .arg(signature_file)
+            .stdin(std::fs::File::open(&msg).unwrap())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "OpenSSH verification failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
-
     // 5) An unknown key → FAILURE.
     {
         let mut payload = Vec::new();
@@ -346,11 +367,10 @@ fn status_reports_agent_endpoint_and_count() {
 
 /// Decode an SSH public-key blob back into `KeyData` for verification.
 fn decode_public_blob(blob: &[u8]) -> ssh_key::public::KeyData {
-    use ssh_encoding::Decode;
-    // ssh-encoding's `Reader` is implemented for `&[u8]` (which advances as it
-    // reads), not for `Cursor`.
-    let mut reader: &[u8] = blob;
-    ssh_key::public::KeyData::decode(&mut reader).unwrap()
+    ssh_key::PublicKey::from_bytes(blob)
+        .unwrap()
+        .key_data()
+        .clone()
 }
 
 /// Shut the daemon down and join its thread.
@@ -369,4 +389,41 @@ fn shutdown(username: &str, running: std::thread::JoinHandle<lp_daemon::Result<(
     }
     // If it didn't stop, still drop the handle (process exit reaps it).
     let _ = running;
+}
+
+/// Import an independently generated OpenSSH identity and preserve its fingerprint.
+#[test]
+fn imports_openssh_rsa_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("identity");
+    let output = std::process::Command::new("ssh-keygen")
+        .args(["-q", "-t", "rsa", "-b", "2048", "-N", "", "-f"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let parsed =
+        keys::parse_private_key(&std::fs::read_to_string(&path).unwrap(), "import").unwrap();
+    let output = std::process::Command::new("ssh-keygen")
+        .args(["-E", "sha256", "-lf"])
+        .arg(path.with_extension("pub"))
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let summary = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(
+        summary.split_whitespace().nth(1).unwrap(),
+        parsed.fingerprint()
+    );
+    let public = decode_public_blob(&parsed.public_blob().unwrap());
+    use signature::Verifier;
+    for flag in [agent::SSH_AGENT_RSA_SHA2_256, agent::SSH_AGENT_RSA_SHA2_512] {
+        let blob = parsed.sign(b"import compatibility", flag).unwrap();
+        let sig = ssh_key::Signature::try_from(blob.as_slice()).unwrap();
+        public.verify(b"import compatibility", &sig).unwrap();
+    }
 }
