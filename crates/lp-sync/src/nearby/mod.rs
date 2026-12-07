@@ -44,11 +44,10 @@ pub use exchange::{Linked, handshake, run};
 
 /// The protocol version, carried in the Noise prologue
 /// (`lan-transport.md` §4.1).
-pub const PROTOCOL_VERSION: u8 = 1;
+pub const PROTOCOL_VERSION: u8 = 2;
 
-/// The largest handshake message accepted (`lan-transport.md` §4.2). Real
-/// messages are 32, 176 and 144 bytes.
-pub const MAX_HANDSHAKE_MESSAGE: usize = 1024;
+/// The largest handshake message accepted (`lan-transport.md` §4.2). The fixed cap covers the four hybrid messages.
+pub const MAX_HANDSHAKE_MESSAGE: usize = 8192;
 
 /// Most vault-key shares one `HELLO` may carry.
 pub const MAX_SHARES: usize = 64;

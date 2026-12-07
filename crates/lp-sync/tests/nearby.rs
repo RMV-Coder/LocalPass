@@ -32,8 +32,14 @@ fn device(pw: &str) -> Device {
 /// `a` pins `b` (one direction of a pairing).
 fn pin(a: &Session, b: &Session, label: &str) {
     let id = b.device_public_identity();
-    a.trust_peer_device(&id.device_id, &id.ed25519_pub, &id.x25519_pub, Some(label))
-        .unwrap();
+    a.pin_peer(
+        &id.device_id,
+        &id.ed25519_pub,
+        &id.x25519_pub,
+        id.hybrid_pub.as_ref(),
+        Some(label),
+    )
+    .unwrap();
 }
 
 fn login(title: &str, password: &str) -> ItemPayload {

@@ -1130,7 +1130,7 @@
               id="paste-id"
               rows="2"
               bind:value={pasted}
-              placeholder="LPDEV1-…"
+              placeholder="LPDEV2-…"
               autocomplete="off"
               spellcheck="false"
               class="mono"

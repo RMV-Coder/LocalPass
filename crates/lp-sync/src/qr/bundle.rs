@@ -30,8 +30,8 @@ use crate::nearby::message;
 use crate::nearby::{MAX_SHARES, MAX_VAULTS};
 
 const BUNDLE_MAGIC: &[u8; 4] = b"LPQB";
-/// The `LPS2` share-blob magic (`sync-protocol.md` §7.1).
-const SHARE_MAGIC: &[u8; 4] = b"LPS2";
+/// The `LPS3` share-blob magic (`sync-protocol.md` §7.1).
+use lp_vault::account::SHARE_BLOB_MAGIC as SHARE_MAGIC;
 /// Flag bit 0: the body has an attachments section.
 const FLAG_ATTACHMENTS: u8 = 0x01;
 /// magic, version, flags, sender, recipient, vault count.
@@ -286,7 +286,7 @@ pub struct Bundle {
     pub recipient: Option<DeviceId>,
     /// The transfer id (the first 8 bytes of the hash).
     pub transfer_id: [u8; 8],
-    /// Signed `LPS2` shares, ascending by vault id.
+    /// Signed `LPS3` shares, ascending by vault id.
     pub shares: Vec<(VaultId, Vec<u8>)>,
     /// Ops per vault, ascending by vault id.
     pub ops: Vec<(VaultId, Vec<StoredOp>)>,

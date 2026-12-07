@@ -1,46 +1,33 @@
-//! Noise XX handshake and transport for the LAN sync link
-//! (`docs/specs/lan-transport.md` §3–§5).
-//!
-//! This module is the crypto boundary for the live transport (PRD §6.2): it is
-//! the only place in the workspace that touches the `snow` Noise
-//! implementation. Callers get a handshake object that writes and reads
-//! messages, exposes the transcript hash and the static keys, and turns into a
-//! transport that encrypts and decrypts records. They never see a private key,
-//! a cipher key, or a nonce.
-//!
-//! # Fixed parameters
-//!
-//! [`NOISE_PARAMS`] is `Noise_XX_25519_ChaChaPoly_SHA256`: the primitives
-//! `lp-crypto` already uses (X25519 via `curve25519-dalek` 4, ChaCha20-Poly1305
-//! via `chacha20poly1305` 0.10, SHA-256 via `sha2` 0.10). `snow` is built with
-//! only those three plus the OS RNG, so no second AEAD, hash or curve enters the
-//! tree. The pattern is not negotiable at runtime (PRD §5.1): a different
-//! protocol needs a different prologue and a new spec version.
-//!
-//! # A fresh static key per handshake
-//!
-//! Every [`NoiseHandshake`] generates its own X25519 static keypair from the OS
-//! CSPRNG. It is **not** the device's long-term X25519 sealing key: the spec
-//! keeps that key for sealed vault-key shares only (key separation,
-//! `lan-transport.md` §3.2). The static key's owner is proven by an Ed25519
-//! signature from the device's identity key carried in the handshake payload
-//! (§3.1) — that binding lives one layer up, in `lp-sync`, which only needs
-//! [`NoiseHandshake::handshake_hash`] and the static public keys from here.
-//!
-//! # Errors
-//!
-//! Anything that depends on received bytes — a failed decrypt, a malformed
-//! handshake message, a bad tag — collapses into the opaque
-//! [`Error::DecryptionFailed`], like every other authentication failure in this
-//! crate. Caller mistakes that depend on no secret (writing out of turn, a
-//! payload too large for one Noise message) are [`Error::NoiseState`].
+//! Hybrid Noise XX for nearby sync. Each connection uses ephemeral X25519 and
+//! ML-KEM-768 material. Device proofs bind the handshake transcript and a
+//! digest of both connection-specific static public keys.
 
-use zeroize::{Zeroize, Zeroizing};
+use clatter::bytearray::ByteArray;
+use clatter::crypto::{cipher::ChaChaPoly, hash::Sha256};
+use clatter::{
+    HybridHandshake, HybridHandshakeParams,
+    handshakepattern::noise_hybrid_xx,
+    traits::{Dh, Handshaker, Kem},
+};
+use sha2::Digest;
+use zeroize::Zeroize;
+mod dh;
+mod kem;
+use dh::X25519;
+use kem::MlKem768;
+
+type Handshake = HybridHandshake<X25519, MlKem768, MlKem768, ChaChaPoly, Sha256>;
+
+fn static_digest(dh: &[u8], kem: &[u8]) -> [u8; 32] {
+    sha2::Sha256::new()
+        .chain_update(b"localpass/nearby/hybrid-static/v2")
+        .chain_update(dh)
+        .chain_update(kem)
+        .finalize()
+        .into()
+}
 
 use crate::error::{Error, Result};
-
-/// The one Noise protocol LocalPass speaks (`lan-transport.md` §4.1).
-pub const NOISE_PARAMS: &str = "Noise_XX_25519_ChaChaPoly_SHA256";
 
 /// The largest Noise message, handshake or transport (Noise spec §3).
 pub const MAX_NOISE_MESSAGE_LEN: usize = 65_535;
@@ -51,19 +38,11 @@ pub const NOISE_TAG_LEN: usize = 16;
 /// The largest plaintext one transport message can carry.
 pub const MAX_TRANSPORT_PLAINTEXT_LEN: usize = MAX_NOISE_MESSAGE_LEN - NOISE_TAG_LEN;
 
-/// Length of an X25519 Noise static public key.
+/// Length of the digest binding both connection-specific static public keys.
 pub const NOISE_STATIC_KEY_LEN: usize = 32;
 
 /// Length of the Noise handshake hash `h` for SHA-256.
 pub const HANDSHAKE_HASH_LEN: usize = 32;
-
-/// Parse the fixed protocol name. It is a compile-time constant, so a failure
-/// here is a build defect, reported without detail.
-fn params() -> Result<snow::params::NoiseParams> {
-    NOISE_PARAMS
-        .parse()
-        .map_err(|_| Error::NoiseState("unsupported noise parameters"))
-}
 
 /// An in-progress Noise XX handshake, as initiator or responder.
 ///
@@ -73,7 +52,7 @@ fn params() -> Result<snow::params::NoiseParams> {
 /// static private key it generated is held only inside `snow` and is dropped
 /// with this value.
 pub struct NoiseHandshake {
-    state: snow::HandshakeState,
+    state: Box<Handshake>,
     local_static: [u8; NOISE_STATIC_KEY_LEN],
 }
 
@@ -97,29 +76,18 @@ impl NoiseHandshake {
     }
 
     fn build(prologue: &[u8], initiator: bool) -> Result<Self> {
-        let builder = snow::Builder::new(params()?);
-        let keypair = builder
-            .generate_keypair()
-            .map_err(|_| Error::NoiseState("could not generate a noise static key"))?;
-        // Hold the private half in a zeroizing buffer for the moment it is
-        // copied into the handshake state.
-        let private = Zeroizing::new(keypair.private);
-        let local_static: [u8; NOISE_STATIC_KEY_LEN] = keypair
-            .public
-            .as_slice()
-            .try_into()
-            .map_err(|_| Error::NoiseState("unexpected noise static key length"))?;
-        let builder = builder
-            .prologue(prologue)
-            .map_err(|_| Error::NoiseState("invalid noise prologue"))?
-            .local_private_key(&private)
-            .map_err(|_| Error::NoiseState("invalid noise static key"))?;
-        let state = if initiator {
-            builder.build_initiator()
-        } else {
-            builder.build_responder()
-        }
-        .map_err(|_| Error::NoiseState("could not start the noise handshake"))?;
+        let dh = X25519::genkey().map_err(|_| Error::NoiseState("static DH generation failed"))?;
+        let kem =
+            MlKem768::genkey().map_err(|_| Error::NoiseState("static KEM generation failed"))?;
+        let local_static = static_digest(dh.public.as_ref(), kem.public.as_slice());
+        let params = HybridHandshakeParams::new(noise_hybrid_xx(), initiator)
+            .with_prologue(prologue)
+            .with_s(dh)
+            .with_s_kem(kem);
+        let state = Box::new(
+            Handshake::new(params)
+                .map_err(|_| Error::NoiseState("could not start hybrid handshake"))?,
+        );
         Ok(Self {
             state,
             local_static,
@@ -133,7 +101,17 @@ impl NoiseHandshake {
     /// [`Error::NoiseState`] if it is not this side's turn, the handshake is
     /// finished, or the message would exceed [`MAX_NOISE_MESSAGE_LEN`].
     pub fn write_message(&mut self, payload: &[u8]) -> Result<Vec<u8>> {
-        let mut buf = vec![0u8; MAX_NOISE_MESSAGE_LEN];
+        if self.state.is_finished() || !self.state.is_write_turn() {
+            return Err(Error::NoiseState("unexpected handshake write"));
+        }
+        let overhead = self
+            .state
+            .get_next_message_overhead()
+            .map_err(|_| Error::NoiseState("invalid handshake state"))?;
+        if payload.len() > MAX_NOISE_MESSAGE_LEN.saturating_sub(overhead) {
+            return Err(Error::NoiseState("handshake message too large"));
+        }
+        let mut buf = vec![0u8; overhead + payload.len()];
         let n = self
             .state
             .write_message(payload, &mut buf)
@@ -149,7 +127,10 @@ impl NoiseHandshake {
     /// [`Error::DecryptionFailed`] for any failure: a malformed or truncated
     /// message, a failed decrypt, or a message out of turn.
     pub fn read_message(&mut self, message: &[u8]) -> Result<Vec<u8>> {
-        let mut buf = vec![0u8; MAX_NOISE_MESSAGE_LEN];
+        if message.len() > MAX_NOISE_MESSAGE_LEN || self.state.is_finished() {
+            return Err(Error::DecryptionFailed);
+        }
+        let mut buf = vec![0u8; message.len()];
         let n = self
             .state
             .read_message(message, &mut buf)
@@ -163,11 +144,12 @@ impl NoiseHandshake {
     /// (`lan-transport.md` §4.3).
     #[must_use]
     pub fn handshake_hash(&self) -> [u8; HANDSHAKE_HASH_LEN] {
-        let mut out = [0u8; HANDSHAKE_HASH_LEN];
-        let h = self.state.get_handshake_hash();
-        let n = h.len().min(HANDSHAKE_HASH_LEN);
-        out[..n].copy_from_slice(&h[..n]);
-        out
+        self.state
+            .get_state()
+            .get_hash()
+            .as_ref()
+            .try_into()
+            .expect("SHA-256 is 32 bytes")
     }
 
     /// This side's static public key for this connection.
@@ -181,13 +163,13 @@ impl NoiseHandshake {
     pub fn remote_static_public(&self) -> Option<[u8; NOISE_STATIC_KEY_LEN]> {
         self.state
             .get_remote_static()
-            .and_then(|k| <[u8; NOISE_STATIC_KEY_LEN]>::try_from(k).ok())
+            .map(|keys| static_digest(keys.dh().as_ref(), keys.kem().as_slice()))
     }
 
     /// Whether every handshake message has been written or read.
     #[must_use]
     pub fn is_finished(&self) -> bool {
-        self.state.is_handshake_finished()
+        self.state.is_finished()
     }
 
     /// Finish the handshake and switch to transport mode.
@@ -198,7 +180,7 @@ impl NoiseHandshake {
     pub fn into_transport(self) -> Result<NoiseTransport> {
         let state = self
             .state
-            .into_transport_mode()
+            .finalize()
             .map_err(|_| Error::NoiseState("the noise handshake is not finished"))?;
         Ok(NoiseTransport { state })
     }
@@ -208,7 +190,7 @@ impl core::fmt::Debug for NoiseHandshake {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("NoiseHandshake")
             .field("initiator", &self.state.is_initiator())
-            .field("finished", &self.state.is_handshake_finished())
+            .field("finished", &self.state.is_finished())
             .finish_non_exhaustive()
     }
 }
@@ -217,7 +199,7 @@ impl core::fmt::Debug for NoiseHandshake {
 /// implicit nonces. A record that is reordered, dropped, duplicated or altered
 /// fails to decrypt.
 pub struct NoiseTransport {
-    state: snow::TransportState,
+    state: clatter::transportstate::TransportState<ChaChaPoly, Sha256>,
 }
 
 impl NoiseTransport {
@@ -235,7 +217,7 @@ impl NoiseTransport {
         let mut buf = vec![0u8; plaintext.len() + NOISE_TAG_LEN];
         let n = self
             .state
-            .write_message(plaintext, &mut buf)
+            .send(plaintext, &mut buf)
             .map_err(|_| Error::NoiseState("could not encrypt the record"))?;
         buf.truncate(n);
         Ok(buf)
@@ -252,7 +234,7 @@ impl NoiseTransport {
             return Err(Error::DecryptionFailed);
         }
         let mut buf = vec![0u8; message.len()];
-        match self.state.read_message(message, &mut buf) {
+        match self.state.receive(message, &mut buf) {
             Ok(n) => {
                 buf.truncate(n);
                 Ok(buf)
@@ -297,6 +279,8 @@ mod tests {
         let m3 = i.write_message(b"initiator proof").unwrap();
         assert_eq!(r.read_message(&m3).unwrap(), b"initiator proof");
         assert_eq!(r.remote_static_public(), Some(i.local_static_public()));
+        let confirmation = r.write_message(&[]).unwrap();
+        assert!(i.read_message(&confirmation).unwrap().is_empty());
         assert!(i.is_finished() && r.is_finished());
         (i.into_transport().unwrap(), r.into_transport().unwrap())
     }

@@ -9,7 +9,7 @@
 import type { NearbyOutcomeView, NearbyReportView, PeerView } from "./types";
 
 /** The QR payload prefix for a listen address (`LPNEAR1-192.168.1.20:47823`),
- *  so a scan can tell it apart from a device-identity QR (`LPDEV1-…`). Must
+ *  so a scan can tell it apart from a device-identity QR (`LPDEV2-…`). Must
  *  match `NEARBY_QR_PREFIX` in src-tauri/src/commands.rs. */
 export const NEARBY_QR_PREFIX = "LPNEAR1-";
 
@@ -40,7 +40,7 @@ export function parseNearbyQr(content: string): string | null {
 
 /** Whether a scanned QR is a device identity rather than an address. */
 export function isIdentityQr(content: string): boolean {
-  return content.trim().startsWith("LPDEV1-");
+  return content.trim().startsWith("LPDEV2-");
 }
 
 /** The other device's display name: its label in the report, else in the

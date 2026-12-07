@@ -42,18 +42,20 @@ fn share_adopt_and_bidirectional_sync_between_real_devices() {
     let ident_a = session_a.device_public_identity();
     let ident_b = session_b.device_public_identity();
     session_a
-        .trust_peer_device(
+        .pin_peer(
             &ident_b.device_id,
             &ident_b.ed25519_pub,
             &ident_b.x25519_pub,
+            ident_b.hybrid_pub.as_ref(),
             Some("device-b"),
         )
         .unwrap();
     session_b
-        .trust_peer_device(
+        .pin_peer(
             &ident_a.device_id,
             &ident_a.ed25519_pub,
             &ident_a.x25519_pub,
+            ident_a.hybrid_pub.as_ref(),
             Some("device-a"),
         )
         .unwrap();
@@ -150,18 +152,20 @@ fn adopting_a_same_named_vault_is_disambiguated() {
     let ident_a = session_a.device_public_identity();
     let ident_b = session_b.device_public_identity();
     session_a
-        .trust_peer_device(
+        .pin_peer(
             &ident_b.device_id,
             &ident_b.ed25519_pub,
             &ident_b.x25519_pub,
+            ident_b.hybrid_pub.as_ref(),
             None,
         )
         .unwrap();
     session_b
-        .trust_peer_device(
+        .pin_peer(
             &ident_a.device_id,
             &ident_a.ed25519_pub,
             &ident_a.x25519_pub,
+            ident_a.hybrid_pub.as_ref(),
             None,
         )
         .unwrap();

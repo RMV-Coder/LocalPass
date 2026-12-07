@@ -1,7 +1,7 @@
 //! Channel announce (`docs/specs/device-pairing.md` §5) — the typing-free
 //! pairing path once two devices already share a sync folder.
 //!
-//! Once two devices point at the same sync root, no `LPDEV1-…` string needs to
+//! Once two devices point at the same sync root, no `LPDEV2-…` string needs to
 //! move by hand: each device drops a small plaintext file advertising its own
 //! public identity, and the others list them and surface the unknown ones as
 //! **pending devices** (§5.3). This module is just that read/write — it makes
@@ -20,7 +20,7 @@
 //!
 //! ```json
 //! {
-//!   "identity": "LPDEV1-…",
+//!   "identity": "LPDEV2-…",
 //!   "label": "Ray's phone",
 //!   "announced_at": 1752537600000
 //! }
@@ -74,7 +74,7 @@ pub struct Announce {
     /// The announcing device's id, **derived from the parsed `identity` string**
     /// (never the file name).
     pub device_id: DeviceId,
-    /// The announcing device's public `LPDEV1-…` identity string (public key
+    /// The announcing device's public `LPDEV2-…` identity string (public key
     /// material only — no secret; sync-protocol.md §6).
     pub identity: String,
     /// An optional human label the announcing device chose ("Ray's phone").
@@ -88,7 +88,7 @@ pub struct Announce {
 /// read — so this struct deliberately omits it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct AnnounceJson {
-    /// The public `LPDEV1-…` identity string.
+    /// The public `LPDEV2-…` identity string.
     identity: String,
     /// An optional human label.
     label: Option<String>,
@@ -210,6 +210,7 @@ mod tests {
             device_id: Id::from_bytes([seed; 16]),
             ed25519_pub: [seed.wrapping_add(1); 32],
             x25519_pub: [seed.wrapping_add(2); 32],
+            hybrid_pub: Some([seed; lp_crypto::pq::PUBLIC_BYTES]),
         }
     }
 

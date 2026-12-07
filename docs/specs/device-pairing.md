@@ -1,5 +1,7 @@
 # LocalPass Device Pairing — QR transport, pairing mode, channel announce
 
+The hybrid candidate supersedes the classical identity, key-share and nearby handshake formats described below. See [Hybrid device transfers](hybrid-device-transfers.md).
+
 Status: **specification, not yet implemented.** Expands `sync-protocol.md` §6
 ("Device pairing & trust") with the *transport* of the identity string and the
 ceremony around it. It changes **no** cryptography and **no** trust rule: the

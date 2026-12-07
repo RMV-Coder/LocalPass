@@ -1,5 +1,7 @@
 # LocalPass Sync Protocol — Encrypted Op Log
 
+The hybrid candidate supersedes the classical identity, key-share and nearby handshake formats described below. See [Hybrid device transfers](hybrid-device-transfers.md).
+
 **Format version: 1**
 **Op wire version: 2**
 **Status: draft-for-implementation**

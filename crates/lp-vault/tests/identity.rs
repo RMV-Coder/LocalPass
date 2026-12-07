@@ -26,6 +26,7 @@ fn op_chain_verifies_across_lock_unlock_sessions() {
     let (session, sk) = AccountStore::create(dir.path(), "test-password").unwrap();
     let device_id_1 = session.device_id();
 
+    let hybrid_before = session.device_public_identity().hybrid_pub.unwrap();
     // Session 1: author some ops.
     let vault_id = session.create_vault("personal").unwrap();
     let item_id = {
@@ -39,9 +40,20 @@ fn op_chain_verifies_across_lock_unlock_sessions() {
     };
     session.lock();
 
+    // Recreate the pre-upgrade schema. The original vault and encrypted
+    // classical device credentials remain in place.
+    rusqlite::Connection::open(dir.path().join(lp_vault::account::ACCOUNT_FILE))
+        .unwrap()
+        .execute("DROP TABLE peer_hybrid_keys", [])
+        .unwrap();
+
     // Session 2: the SAME device identity must be reconstructed, and new ops
     // must extend the same chain under the same public key.
     let session2 = unlock(&dir, "test-password", &sk);
+    assert_eq!(
+        session2.device_public_identity().hybrid_pub.unwrap(),
+        hybrid_before
+    );
     assert_eq!(
         session2.device_id(),
         device_id_1,

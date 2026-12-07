@@ -117,6 +117,7 @@ pub(crate) fn list_peers(session: &Session) -> Result<Response, Response> {
                 device_id: p.device_id,
                 ed25519_pub: p.ed25519_pub,
                 x25519_pub: p.x25519_pub,
+                hybrid_pub: p.hybrid_pub,
             };
             WirePeer {
                 device_id: p.device_id.to_hyphenated(),
@@ -162,10 +163,11 @@ pub(crate) fn trust_device(
     }
 
     session
-        .trust_peer_device(
+        .pin_peer(
             &identity.device_id,
             &identity.ed25519_pub,
             &identity.x25519_pub,
+            identity.hybrid_pub.as_ref(),
             label,
         )
         .map_err(|e| usage(format!("could not trust the device: {e}")))?;

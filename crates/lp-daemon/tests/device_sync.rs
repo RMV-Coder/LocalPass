@@ -4,7 +4,7 @@
 //! Drives the daemon [`engine::handle`] directly against fresh tempdir profiles
 //! (like `create_vault.rs`). Covers:
 //!
-//! - `ExportIdentity` returns a parseable `LPDEV1-…` string + its fingerprint.
+//! - `ExportIdentity` returns a parseable `LPDEV2-…` string + its fingerprint.
 //! - `TrustDevice` with a MATCHING fingerprint succeeds and appears in
 //!   `ListPeers`; with a WRONG fingerprint is refused; with an empty
 //!   confirmation is refused; a garbage identity string errors.
@@ -83,7 +83,7 @@ fn export_identity_returns_a_parseable_lpdev1_string() {
 
     let (device_id, identity_string, fingerprint) = export_identity(&mut state, &profile);
     assert_eq!(device_id.len(), 36, "hyphenated UUID device id");
-    assert!(identity_string.starts_with("LPDEV1-"));
+    assert!(identity_string.starts_with("LPDEV2-"));
 
     // The string parses back and its fingerprint matches what the daemon reported.
     let parsed = DeviceIdentity::from_export_string(&identity_string).unwrap();
