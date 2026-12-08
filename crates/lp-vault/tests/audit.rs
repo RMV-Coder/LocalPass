@@ -301,17 +301,39 @@ fn share_and_trust_are_logged() {
     let dir = TempDir::new().unwrap();
     let (session, _sk) = AccountStore::create(dir.path(), PW).unwrap();
 
-    // Trust a fabricated peer → DeviceTrust.
-    let peer_id = lp_vault::Id::new();
+    let peer_dir = TempDir::new().unwrap();
+    let (recipient, _) = AccountStore::create(peer_dir.path(), PW).unwrap();
+    let identity = recipient.device_public_identity();
     session
-        .trust_peer_device(&peer_id, &[1u8; 32], &[2u8; 32], Some("laptop"))
+        .trust_peer_device(
+            &identity.device_id,
+            &identity.ed25519_pub,
+            &identity.x25519_pub,
+            Some("laptop"),
+        )
         .unwrap();
     assert_eq!(count_kind(dir.path(), 10), 1, "DeviceTrust logged");
 
-    // Share a vault key to that peer → VaultShare.
     let vault_id = session.create_vault("v").unwrap();
-    let peer = session.peer_device(&peer_id).unwrap().unwrap();
-    let _ = session.share_vault_key_to_peer(&vault_id, &peer);
+    let legacy = session.peer_device(&identity.device_id).unwrap().unwrap();
+    assert!(session.share_vault_key_to_peer(&vault_id, &legacy).is_err());
+    assert_eq!(
+        count_kind(dir.path(), 9),
+        0,
+        "a refused share is not a completed share"
+    );
+
+    session
+        .pin_peer(
+            &identity.device_id,
+            &identity.ed25519_pub,
+            &identity.x25519_pub,
+            identity.hybrid_pub.as_ref(),
+            Some("laptop"),
+        )
+        .unwrap();
+    let peer = session.peer_device(&identity.device_id).unwrap().unwrap();
+    session.share_vault_key_to_peer(&vault_id, &peer).unwrap();
     assert_eq!(count_kind(dir.path(), 9), 1, "VaultShare logged");
     session.verify_audit_chain().unwrap();
 }
