@@ -62,7 +62,7 @@ blake3 = "1"
 # --- (curve25519-dalek 4, chacha20poly1305 0.10, sha2 0.10). `std` stays OFF on
 # --- purpose: snow's `std` feature turns on `ring/std`, which would pull ring
 # --- (a C/asm crypto stack) into the tree. No BLAKE2, AES-GCM or P-256. ---
-snow = { version = "0.10", default-features = false, features = [
+snow = { version = "0.10.2", default-features = false, features = [
     "use-curve25519",
     "use-chacha20poly1305",
     "use-sha2",

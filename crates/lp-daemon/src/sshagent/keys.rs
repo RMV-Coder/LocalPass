@@ -9,24 +9,11 @@
 //! user stores in a vault are **foreign artifacts** — arbitrary OpenSSH-format
 //! Ed25519/RSA keypairs the user generated elsewhere (or with `localpass ssh
 //! generate`). Parsing and signing with them is exactly like `lp-porter` using
-//! the `age` crate for foreign archive crypto: it stays out of `lp-crypto`, and
-//! it reuses the same RustCrypto/dalek stack `lp-crypto` already pins (so there
-//! is no duplicated crypto surface — verified via `cargo tree`).
+//! the `age` crate for archive crypto. The agent delegates SSH-format key
+//! handling and hash-specific signing to `ssh-key`.
 //!
-//! All `ssh-key` / `rsa` usage in the daemon is confined to this module.
-//!
-//! # Zeroization
-//!
-//! [`ssh_key::PrivateKey`] and its `KeypairData` hold their secret scalars in
-//! `zeroize`-on-drop containers (Ed25519 via `ed25519-dalek`'s `SigningKey`
-//! zeroization; RSA via `num-bigint-dig`/`rsa`'s zeroizing secrets). We parse a
-//! key from the decrypted item payload **on demand** for each sign request and
-//! let it drop at the end of the call — there is no long-lived private-key
-//! cache. So a rotated key is picked up immediately (the next sign reads the
-//! current item payload), and the private scalar exists in memory only for the
-//! duration of one signing operation. The intermediate `RsaPrivateKey` we build
-//! for RSA signing (see [`ParsedKey::sign`]) likewise zeroizes on drop.
-//!
+//! Keys are parsed from the unlocked vault on demand for each sign request.
+//! The agent keeps no separate signing-key cache.
 //! # Encrypted PEMs
 //!
 //! An encrypted OpenSSH private key (passphrase-protected) is **not supported**:
@@ -35,19 +22,10 @@
 //! ([`ssh_key::PrivateKey::is_encrypted`]) and returns a clear [`KeyError`]
 //! naming the situation; the caller maps it to an agent failure.
 //!
-//! # RSA note (ssh-key 0.6.7 bug worked around here)
-//!
-//! ssh-key 0.6.7's `TryFrom<&RsaKeypair> for rsa::RsaPrivateKey` passes the
-//! prime `p` **twice** instead of `p` and `q`, so its built-in RSA signing (and
-//! any conversion through it) fails with a crypto error on a real key. We
-//! therefore build the `rsa::RsaPrivateKey` ourselves from the keypair's
-//! components (`n, e, d, p, q`), which are public fields, and precompute the CRT
-//! values — sidestepping the bug. Ed25519 signing uses ssh-key's own path.
-
-use ssh_encoding::Encode;
+use ssh_key::encoding::Encode;
 use ssh_key::private::KeypairData;
-use ssh_key::rand_core::OsRng;
 use ssh_key::{Algorithm, HashAlg, LineEnding, PrivateKey, Signature};
+use ssh_key::{getrandom::SysRng, rand_core::UnwrapErr};
 
 use crate::sshagent::protocol::{SSH_AGENT_RSA_SHA2_256, SSH_AGENT_RSA_SHA2_512};
 
@@ -227,10 +205,10 @@ pub struct GeneratedKey {
 /// [`KeyError::Sign`] on an (unexpected) keygen or render failure.
 pub fn generate(algorithm: GenAlgorithm, comment: &str) -> Result<GeneratedKey, KeyError> {
     let mut key = match algorithm {
-        GenAlgorithm::Ed25519 => PrivateKey::random(&mut OsRng, Algorithm::Ed25519)
+        GenAlgorithm::Ed25519 => PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519)
             .map_err(|e| KeyError::Sign(e.to_string()))?,
         GenAlgorithm::Rsa4096 => {
-            let kp = ssh_key::private::RsaKeypair::random(&mut OsRng, 4096)
+            let kp = ssh_key::private::RsaKeypair::random(&mut UnwrapErr(SysRng), 4096)
                 .map_err(|e| KeyError::Sign(e.to_string()))?;
             PrivateKey::from(kp)
         }
@@ -256,56 +234,21 @@ pub fn generate(algorithm: GenAlgorithm, comment: &str) -> Result<GeneratedKey, 
 
 /// Sign `data` with an RSA keypair, honoring the SHA-2 flags.
 ///
-/// Builds a correct `rsa::RsaPrivateKey` from the keypair components (working
-/// around the ssh-key 0.6.7 `p`-twice bug — see module docs), precomputes CRT
-/// values, and signs with PKCS#1 v1.5 over the requested hash.
 fn rsa_sign(
     kp: &ssh_key::private::RsaKeypair,
     data: &[u8],
     flags: u32,
 ) -> Result<Signature, KeyError> {
-    use rsa::pkcs1v15::{Signature as RsaSig, SigningKey};
-    use signature::{SignatureEncoding, Signer};
-    use ssh_key::sha2::{Sha256, Sha512};
+    use signature::Signer;
 
-    // Build the RSA private key from components with the CORRECT p and q.
-    let n = rsa::BigUint::try_from(&kp.public.n).map_err(|e| KeyError::Sign(e.to_string()))?;
-    let e = rsa::BigUint::try_from(&kp.public.e).map_err(|e| KeyError::Sign(e.to_string()))?;
-    let d = rsa::BigUint::try_from(&kp.private.d).map_err(|e| KeyError::Sign(e.to_string()))?;
-    let p = rsa::BigUint::try_from(&kp.private.p).map_err(|e| KeyError::Sign(e.to_string()))?;
-    let q = rsa::BigUint::try_from(&kp.private.q).map_err(|e| KeyError::Sign(e.to_string()))?;
-    let mut rk = rsa::RsaPrivateKey::from_components(n, e, d, vec![p, q])
-        .map_err(|e| KeyError::Sign(e.to_string()))?;
-    rk.precompute().map_err(|e| KeyError::Sign(e.to_string()))?;
-
-    // Choose the hash: SHA-512 flag, SHA-256 flag, or default SHA-512.
-    // (SHA-512 takes precedence if both are somehow set; we never sign SHA-1.)
-    let use_sha256 = flags & SSH_AGENT_RSA_SHA2_256 != 0 && flags & SSH_AGENT_RSA_SHA2_512 == 0;
-    if use_sha256 {
-        let raw: RsaSig = SigningKey::<Sha256>::new(rk)
-            .try_sign(data)
-            .map_err(|e| KeyError::Sign(e.to_string()))?;
-        Signature::new(
-            Algorithm::Rsa {
-                hash: Some(HashAlg::Sha256),
-            },
-            raw.to_bytes().to_vec(),
-        )
-        .map_err(|e| KeyError::Sign(e.to_string()))
+    let hash = if flags & SSH_AGENT_RSA_SHA2_256 != 0 && flags & SSH_AGENT_RSA_SHA2_512 == 0 {
+        HashAlg::Sha256
     } else {
-        // The SHA-512 flag and the no-flag default both land here — we sign
-        // rsa-sha2-512, never legacy SHA-1 `ssh-rsa`.
-        let raw: RsaSig = SigningKey::<Sha512>::new(rk)
-            .try_sign(data)
-            .map_err(|e| KeyError::Sign(e.to_string()))?;
-        Signature::new(
-            Algorithm::Rsa {
-                hash: Some(HashAlg::Sha512),
-            },
-            raw.to_bytes().to_vec(),
-        )
+        HashAlg::Sha512
+    };
+    (kp, Some(hash))
+        .try_sign(data)
         .map_err(|e| KeyError::Sign(e.to_string()))
-    }
 }
 
 /// Encode a signature to the OpenSSH signature blob (`string algo || string
@@ -365,17 +308,28 @@ mod tests {
         use signature::Verifier;
         // Build a 2048-bit RSA key directly (generate() only offers 4096, which
         // is slow; the sign path is identical).
-        let kp = ssh_key::private::RsaKeypair::random(&mut OsRng, 2048).unwrap();
+        let kp = ssh_key::private::RsaKeypair::random(&mut UnwrapErr(SysRng), 2048).unwrap();
         let key = PrivateKey::from(kp);
         let pem = key.to_openssh(LineEnding::LF).unwrap().to_string();
         let parsed = parse_private_key(&pem, "rsa").unwrap();
         assert_eq!(parsed.algorithm_str(), "ssh-rsa");
         let data = b"rsa challenge data";
 
-        for flag in [SSH_AGENT_RSA_SHA2_256, SSH_AGENT_RSA_SHA2_512, 0] {
+        for flag in [
+            SSH_AGENT_RSA_SHA2_256,
+            SSH_AGENT_RSA_SHA2_512,
+            0,
+            SSH_AGENT_RSA_SHA2_256 | SSH_AGENT_RSA_SHA2_512,
+        ] {
             let blob = parsed.sign(data, flag).unwrap();
             let sig = Signature::try_from(blob.as_slice()).unwrap();
             key.public_key().key_data().verify(data, &sig).unwrap();
+            assert!(
+                key.public_key()
+                    .key_data()
+                    .verify(b"changed", &sig)
+                    .is_err()
+            );
             // A 0 flag defaults to SHA-512.
             let expect = if flag == SSH_AGENT_RSA_SHA2_256 {
                 HashAlg::Sha256
@@ -400,8 +354,8 @@ mod tests {
     #[test]
     fn encrypted_key_is_rejected() {
         // Generate a key, then encrypt it with a passphrase via ssh-key.
-        let key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519).unwrap();
-        let encrypted = key.encrypt(&mut OsRng, "hunter2").unwrap();
+        let key = PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519).unwrap();
+        let encrypted = key.encrypt(&mut SysRng, "hunter2").unwrap();
         let pem = encrypted.to_openssh(LineEnding::LF).unwrap().to_string();
         match parse_private_key(&pem, "locked-key") {
             Err(KeyError::Encrypted(name)) => assert_eq!(name, "locked-key"),
