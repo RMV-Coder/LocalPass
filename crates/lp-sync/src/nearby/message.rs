@@ -365,7 +365,7 @@ mod tests {
 
     #[test]
     fn hello_and_blob_want_round_trip() {
-        let shares = vec![(vid(1), b"LPS2-a".to_vec()), (vid(2), b"LPS2-b".to_vec())];
+        let shares = vec![(vid(1), b"LPS3-a".to_vec()), (vid(2), b"LPS3-b".to_vec())];
         assert_eq!(
             decode_hello(&encode_hello(&shares).unwrap()).unwrap(),
             shares

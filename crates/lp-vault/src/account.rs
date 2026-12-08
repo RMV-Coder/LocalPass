@@ -89,7 +89,7 @@ impl AccountStore {
         )
         .map_err(Error::from_crypto)?;
 
-        let device = DeviceIdentity::generate();
+        let device = DeviceIdentity::generate(&account_key)?;
         let now = db::now_millis();
         // A 16-byte id that identifies (never stores) the Secret Key.
         let secret_key_id = Id::new();
@@ -99,6 +99,7 @@ impl AccountStore {
 
         let tx = conn.transaction()?;
         tx.execute_batch(db::ACCOUNT_STORE_DDL)?;
+        tx.execute_batch(PEER_HYBRID_DDL)?;
         // The device-local audit log (PRD §4.9) lives in the account store; create
         // it up front so a fresh store never needs the forward-only migration.
         tx.execute_batch(db::AUDIT_LOG_DDL)?;
@@ -241,6 +242,7 @@ impl AccountStore {
         let account_key = AccountKey::from_inner(account_key_inner);
 
         let device = DeviceIdentity::load(&conn, &account_key)?;
+        conn.execute_batch(PEER_HYBRID_DDL)?;
 
         let session = Session {
             dir: dir.to_path_buf(),
@@ -641,11 +643,11 @@ fn open_secret_32(
 /// sealed_name` (see [`Session::share_vault_key_to_peer`]). Structural only —
 /// no crypto; both segments are still sealed.
 /// Leading magic of a signed vault-key share blob (format 2).
-pub const SHARE_BLOB_MAGIC: &[u8; 4] = b"LPS2";
+pub const SHARE_BLOB_MAGIC: &[u8; 4] = b"LPS3";
 
 /// Ed25519 signing context for a vault-key share (see
 /// [`Session::share_vault_key_to_peer`]).
-pub const SHARE_SIGN_CONTEXT: &str = "localpass/v1/sign/vault-key-share";
+pub const SHARE_SIGN_CONTEXT: &str = "localpass/v1/sign/vault-key-share-hybrid";
 
 /// Refusal for a share blob in the old, unsigned format.
 pub const UNSIGNED_SHARE: &str =
@@ -689,7 +691,7 @@ fn share_signed_message(
 }
 
 /// Parse a signed share blob:
-/// `"LPS2" || sender_device_id(16) || u32 LE len || sealed_key || u32 LE len ||
+/// `"LPS3" || sender_device_id(16) || u32 LE len || sealed_key || u32 LE len ||
 /// sealed_name || signature(64)`.
 fn split_share_blob(blob: &[u8]) -> Result<SignedShare<'_>> {
     fn take(b: &[u8]) -> Result<(&[u8], &[u8])> {
@@ -702,6 +704,11 @@ fn split_share_blob(blob: &[u8]) -> Result<SignedShare<'_>> {
             return Err(Error::Invalid("share blob truncated (segment)"));
         }
         Ok(rest.split_at(n))
+    }
+    if blob.starts_with(b"LPS2") {
+        return Err(Error::Invalid(
+            "classical key share refused: upgrade both devices, confirm fingerprints and re-share",
+        ));
     }
     let Some(rest) = blob.strip_prefix(SHARE_BLOB_MAGIC.as_slice()) else {
         return Err(Error::Invalid(UNSIGNED_SHARE));
@@ -745,6 +752,11 @@ fn disambiguate_vault_name(existing: &[String], desired: &str) -> String {
         .expect("an unbounded counter always yields a free name")
 }
 
+const PEER_HYBRID_DDL: &str = "CREATE TABLE IF NOT EXISTS peer_hybrid_keys (
+    device_id BLOB PRIMARY KEY REFERENCES peer_devices(device_id) ON DELETE CASCADE,
+    ed25519_pub BLOB NOT NULL, x25519_pub BLOB NOT NULL, recipient BLOB NOT NULL
+)";
+
 /// This device's identity: the live keypairs and their public bytes.
 ///
 /// Private keypairs are held in memory for the [`Session`] lifetime and dropped
@@ -757,24 +769,28 @@ pub(crate) struct DeviceIdentity {
     // ([`Session::open_sealed_to_me`]). Held so the live identity is complete
     // and lock() zeroizes it too.
     pub(crate) sealing: SealingKeyPair,
+    hybrid: lp_crypto::pq::DeviceRecipient,
     pub(crate) ed25519_pub: [u8; 32],
     pub(crate) x25519_pub: [u8; 32],
 }
 
 impl DeviceIdentity {
     /// Generate a fresh device identity (new device_id + keypairs).
-    fn generate() -> Self {
+    fn generate(account_key: &AccountKey) -> Result<Self> {
+        let device_id = Id::new();
         let signing = SigningKeyPair::generate();
         let sealing = SealingKeyPair::generate();
         let ed25519_pub = signing.verifying_key().to_bytes();
         let x25519_pub = sealing.public_key().to_bytes();
-        Self {
-            device_id: Id::new(),
+        Ok(Self {
+            device_id,
+            hybrid: lp_crypto::pq::DeviceRecipient::derive(account_key, device_id.as_bytes())
+                .map_err(Error::from_crypto)?,
             signing,
             sealing,
             ed25519_pub,
             x25519_pub,
-        }
+        })
     }
 
     /// Insert the `device_identity` row.
@@ -861,6 +877,8 @@ impl DeviceIdentity {
         }
 
         Ok(Self {
+            hybrid: lp_crypto::pq::DeviceRecipient::derive(account_key, device_id.as_bytes())
+                .map_err(Error::from_crypto)?,
             device_id,
             signing,
             sealing,
@@ -880,6 +898,8 @@ pub struct DeviceIdentityInfo {
     pub ed25519_pub: [u8; 32],
     /// The X25519 sealing public key (key-share recipient).
     pub x25519_pub: [u8; 32],
+    /// Pinned hybrid recipient. Absent for classical-only peer records.
+    pub hybrid_pub: Option<[u8; lp_crypto::pq::PUBLIC_BYTES]>,
 }
 
 /// A trusted peer device's pinned public keys (a `peer_devices` row,
@@ -893,6 +913,8 @@ pub struct PeerDevice {
     pub ed25519_pub: [u8; 32],
     /// The peer's X25519 sealing public key (key-share recipient).
     pub x25519_pub: [u8; 32],
+    /// Pinned hybrid recipient. Absent for classical-only peer records.
+    pub hybrid_pub: Option<[u8; lp_crypto::pq::PUBLIC_BYTES]>,
     /// When the SAS confirmation recorded this trust (unix millis).
     pub verified_at: i64,
     /// An optional user label ("laptop").
@@ -1190,6 +1212,7 @@ impl Session {
             device_id: self.device.device_id,
             ed25519_pub: self.device.ed25519_pub,
             x25519_pub: self.device.x25519_pub,
+            hybrid_pub: Some(self.device.hybrid.public()),
         }
     }
 
@@ -1208,8 +1231,24 @@ impl Session {
         x25519_pub: &[u8; 32],
         label: Option<&str>,
     ) -> Result<()> {
-        let conn = db::open_connection(&self.account_path())?;
-        conn.execute(
+        self.pin_peer(device_id, ed25519_pub, x25519_pub, None, label)
+    }
+
+    /// Pin the hybrid recipient together with the fingerprint-confirmed signing key.
+    ///
+    /// # Errors
+    /// Returns a storage error if the pin cannot be persisted atomically.
+    pub fn pin_peer(
+        &self,
+        device_id: &DeviceId,
+        ed25519_pub: &[u8; 32],
+        x25519_pub: &[u8; 32],
+        hybrid: Option<&[u8; lp_crypto::pq::PUBLIC_BYTES]>,
+        label: Option<&str>,
+    ) -> Result<()> {
+        let mut conn = db::open_connection(&self.account_path())?;
+        let tx = conn.transaction()?;
+        tx.execute(
             "INSERT INTO peer_devices (device_id, ed25519_pub, x25519_pub, verified_at, label)
              VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(device_id) DO UPDATE SET
@@ -1225,6 +1264,14 @@ impl Session {
                 label,
             ],
         )?;
+        tx.execute(
+            "DELETE FROM peer_hybrid_keys WHERE device_id=?1",
+            [device_id.as_bytes().as_slice()],
+        )?;
+        if let Some(key) = hybrid {
+            tx.execute("INSERT INTO peer_hybrid_keys(device_id,ed25519_pub,x25519_pub,recipient) VALUES (?1,?2,?3,?4)", params![device_id.to_vec(), ed25519_pub.as_slice(), x25519_pub.as_slice(), key.as_slice()])?;
+        }
+        tx.commit()?;
         // Trusting a peer device is an audited action (PRD §4.9 "shares"): record
         // the pinned peer id (non-secret). Best-effort — never fail the trust over
         // an audit hiccup.
@@ -1240,8 +1287,8 @@ impl Session {
     pub fn peer_devices(&self) -> Result<Vec<PeerDevice>> {
         let conn = db::open_connection(&self.account_path())?;
         let mut stmt = conn.prepare(
-            "SELECT device_id, ed25519_pub, x25519_pub, verified_at, label
-               FROM peer_devices ORDER BY verified_at",
+            "SELECT device_id, ed25519_pub, x25519_pub, verified_at, label, recipient
+               FROM peer_devices LEFT JOIN peer_hybrid_keys USING(device_id,ed25519_pub,x25519_pub) ORDER BY verified_at",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok((
@@ -1250,15 +1297,23 @@ impl Session {
                 r.get::<_, Vec<u8>>(2)?,
                 r.get::<_, i64>(3)?,
                 r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<Vec<u8>>>(5)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (id, ed, x, verified_at, label) = row?;
+            let (id, ed, x, verified_at, label, hybrid) = row?;
             out.push(PeerDevice {
                 device_id: Id::from_slice(&id)?,
                 ed25519_pub: to_32(&ed, "stored peer ed25519_pub was not 32 bytes")?,
                 x25519_pub: to_32(&x, "stored peer x25519_pub was not 32 bytes")?,
+                hybrid_pub: hybrid
+                    .map(|bytes| {
+                        bytes
+                            .try_into()
+                            .map_err(|_| Error::Invalid("invalid stored hybrid recipient"))
+                    })
+                    .transpose()?,
                 verified_at,
                 label,
             });
@@ -1276,8 +1331,8 @@ impl Session {
         let conn = db::open_connection(&self.account_path())?;
         let row = conn
             .query_row(
-                "SELECT ed25519_pub, x25519_pub, verified_at, label
-                   FROM peer_devices WHERE device_id = ?1",
+                "SELECT ed25519_pub, x25519_pub, verified_at, label, recipient
+                   FROM peer_devices LEFT JOIN peer_hybrid_keys USING(device_id,ed25519_pub,x25519_pub) WHERE device_id = ?1",
                 params![device_id.to_vec()],
                 |r| {
                     Ok((
@@ -1285,16 +1340,24 @@ impl Session {
                         r.get::<_, Vec<u8>>(1)?,
                         r.get::<_, i64>(2)?,
                         r.get::<_, Option<String>>(3)?,
+                        r.get::<_, Option<Vec<u8>>>(4)?,
                     ))
                 },
             )
             .optional()?;
         match row {
             None => Ok(None),
-            Some((ed, x, verified_at, label)) => Ok(Some(PeerDevice {
+            Some((ed, x, verified_at, label, hybrid)) => Ok(Some(PeerDevice {
                 device_id: *device_id,
                 ed25519_pub: to_32(&ed, "stored peer ed25519_pub was not 32 bytes")?,
                 x25519_pub: to_32(&x, "stored peer x25519_pub was not 32 bytes")?,
+                hybrid_pub: hybrid
+                    .map(|bytes| {
+                        bytes
+                            .try_into()
+                            .map_err(|_| Error::Invalid("invalid stored hybrid recipient"))
+                    })
+                    .transpose()?,
                 verified_at,
                 label,
             })),
@@ -1346,12 +1409,17 @@ impl Session {
     /// [`Error::Crypto`] on a seal failure (e.g. a low-order recipient key).
     pub fn seal_to_peer(
         &self,
-        peer_x25519_pub: &[u8; 32],
+        peer_device: &DeviceId,
         plaintext: &[u8],
         aad: &[u8],
     ) -> Result<Vec<u8>> {
-        let recipient = lp_crypto::PublicSealingKey::from_bytes(*peer_x25519_pub);
-        lp_crypto::seal_for(&recipient, plaintext, aad).map_err(Error::from_crypto)
+        let peer = self
+            .peer_device(peer_device)?
+            .ok_or(Error::NotFound("peer device"))?;
+        let recipient = peer.hybrid_pub.ok_or(Error::Invalid(
+            "peer upgrade and fingerprint confirmation required",
+        ))?;
+        lp_crypto::pq::seal(&recipient, plaintext, aad).map_err(Error::from_crypto)
     }
 
     /// Open a blob sealed to **this** device's X25519 key (the counterpart of
@@ -1363,7 +1431,7 @@ impl Session {
     /// bytes were tampered; [`Error::Crypto`] on a malformed sealed message.
     pub fn open_sealed_to_me(&self, sealed: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
         self.device
-            .sealing
+            .hybrid
             .open(sealed, aad)
             .map_err(Error::from_crypto)
     }
@@ -1372,7 +1440,7 @@ impl Session {
     /// cross-device sharing (PRD §4.5, single-user multi-device). Returns the
     /// opaque share blob shipped via the sync channel's `keys/` dir.
     ///
-    /// Blob layout (format 2): `"LPS2" || sender_device_id || u32 LE len ||
+    /// Blob layout (format 2): `"LPS3" || sender_device_id || u32 LE len ||
     /// sealed_key || u32 LE len || sealed_name || Ed25519 signature`. The
     /// signature (context [`SHARE_SIGN_CONTEXT`], this device's signing key)
     /// covers the vault id, the recipient and sender ids, and both sealed
@@ -1393,6 +1461,18 @@ impl Session {
         vault_id: &VaultId,
         peer: &PeerDevice,
     ) -> Result<Vec<u8>> {
+        let current = self
+            .peer_device(&peer.device_id)?
+            .ok_or(Error::NotFound("peer device"))?;
+        if current.hybrid_pub.is_none()
+            || current.hybrid_pub != peer.hybrid_pub
+            || current.ed25519_pub != peer.ed25519_pub
+            || current.x25519_pub != peer.x25519_pub
+        {
+            return Err(Error::Invalid(
+                "peer upgrade and fingerprint confirmation required",
+            ));
+        }
         // Unwrap the VaultKey + name exactly as open_vault / list_vaults do.
         let conn = db::open_connection(&self.account_path())?;
         let (wrapped, name_env, deleted): (Vec<u8>, Vec<u8>, Option<i64>) = conn
@@ -1423,15 +1503,17 @@ impl Session {
             .open(&name_envelope, &aad::vault_name(vault_id))
             .map_err(Error::from_crypto)?;
 
-        let recipient = lp_crypto::PublicSealingKey::from_bytes(peer.x25519_pub);
-        let sealed_key = lp_crypto::seal_key_for(
-            &recipient,
+        let recipient = peer.hybrid_pub.as_ref().ok_or(Error::Invalid(
+            "peer upgrade and fingerprint confirmation required",
+        ))?;
+        let sealed_key = lp_crypto::pq::seal_key(
+            recipient,
             &vault_key,
             &aad::share_vault_key(vault_id, &peer.device_id),
         )
         .map_err(Error::from_crypto)?;
-        let sealed_name = lp_crypto::seal_for(
-            &recipient,
+        let sealed_name = lp_crypto::pq::seal(
+            recipient,
             &name,
             &aad::share_vault_name(vault_id, &peer.device_id),
         )
@@ -1491,6 +1573,7 @@ impl Session {
             self.device.ed25519_pub
         } else {
             self.peer_device(&share.sender)?
+                .filter(|peer| peer.hybrid_pub.is_some())
                 .ok_or(Error::Invalid(UNTRUSTED_SHARE_SENDER))?
                 .ed25519_pub
         };
@@ -1513,13 +1596,13 @@ impl Session {
 
         let key = self
             .device
-            .sealing
+            .hybrid
             .open_key(sealed_key, &aad::share_vault_key(vault_id, &me))
             .map_err(Error::from_crypto)?;
         let vault_key = VaultKey::from_inner(key);
         let name = self
             .device
-            .sealing
+            .hybrid
             .open(sealed_name, &aad::share_vault_name(vault_id, &me))
             .map_err(Error::from_crypto)?;
 

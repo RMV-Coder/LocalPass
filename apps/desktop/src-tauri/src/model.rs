@@ -223,7 +223,7 @@ pub struct CreatedAccount {
 pub struct DeviceIdentityView {
     /// This device's id (hyphenated UUID).
     pub device_id: String,
-    /// The compact `LPDEV1-…` identity string to hand to a peer.
+    /// The compact `LPDEV2-…` identity string to hand to a peer.
     pub identity_string: String,
     /// The out-of-band comparison fingerprint (`xxxx-xxxx-xxxx-xxxx`).
     pub fingerprint: String,
@@ -335,7 +335,7 @@ pub struct PendingDeviceView {
     /// The announcing device's id (hyphenated UUID), derived from its identity
     /// string (never trusted from the announce file name).
     pub device_id: String,
-    /// The announcing device's public `LPDEV1-…` identity string — what the
+    /// The announcing device's public `LPDEV2-…` identity string — what the
     /// "Use for trust" button drops into the trust box.
     pub identity_string: String,
     /// The out-of-band comparison fingerprint (`xxxx-xxxx-xxxx-xxxx`).

@@ -41,7 +41,7 @@ describe("parseNearbyQr", () => {
   });
 
   it("refuses anything that is not an address", () => {
-    expect(parseNearbyQr("LPDEV1-0011aabb")).toBeNull();
+    expect(parseNearbyQr("LPDEV2-0011aabb")).toBeNull();
     expect(parseNearbyQr("https://example.com")).toBeNull();
     expect(parseNearbyQr("laptop.local:47823")).toBeNull();
     expect(parseNearbyQr("300.1.1.1")).toBeNull();
@@ -51,7 +51,7 @@ describe("parseNearbyQr", () => {
   });
 
   it("tells an identity QR apart", () => {
-    expect(isIdentityQr("LPDEV1-abc")).toBe(true);
+    expect(isIdentityQr("LPDEV2-abc")).toBe(true);
     expect(isIdentityQr(`${NEARBY_QR_PREFIX}10.0.0.5`)).toBe(false);
   });
 });

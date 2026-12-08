@@ -377,7 +377,7 @@ pub enum Request {
     TrustDevice {
         /// The profile directory being operated on.
         profile: String,
-        /// The peer's exported `LPDEV1-…` identity string.
+        /// The peer's exported `LPDEV2-…` identity string.
         identity_string: String,
         /// The fingerprint the user confirmed matches the other device
         /// out-of-band. Empty means "not confirmed" → the daemon refuses.
@@ -1265,7 +1265,7 @@ pub struct WirePendingDevice {
     /// The announcing device's id (hyphenated UUID), derived from its parsed
     /// identity string — **never** trusted from the announce file name (§5.2).
     pub device_id: String,
-    /// The announcing device's public `LPDEV1-…` identity string, ready to feed
+    /// The announcing device's public `LPDEV2-…` identity string, ready to feed
     /// to [`Request::TrustDevice`] once the user confirms the fingerprint.
     pub identity_string: String,
     /// The out-of-band comparison fingerprint (`xxxx-xxxx-xxxx-xxxx`), derived
@@ -1891,7 +1891,7 @@ pub enum Response {
     DeviceIdentity {
         /// This device's id (hyphenated UUID).
         device_id: String,
-        /// The compact, CRC-checked `LPDEV1-…` identity string to hand to a peer.
+        /// The compact, CRC-checked `LPDEV2-…` identity string to hand to a peer.
         identity_string: String,
         /// The out-of-band comparison fingerprint (`xxxx-xxxx-xxxx-xxxx`).
         fingerprint: String,

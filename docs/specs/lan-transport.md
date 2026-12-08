@@ -1,5 +1,7 @@
 # LocalPass LAN Transport — direct device-to-device sync ("Sync with a nearby device")
 
+The hybrid candidate supersedes the classical identity, key-share and nearby handshake formats described below. See [Hybrid device transfers](hybrid-device-transfers.md).
+
 **Protocol version: 1** (carried in the Noise prologue)
 **Status: implemented (core, daemon, CLI, desktop Devices screen, Android
 in-process backend); mDNS discovery is a follow-up — see §12**

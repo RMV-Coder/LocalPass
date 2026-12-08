@@ -857,7 +857,7 @@ pub fn delete_item(vault: String, id: String) -> Result<(), String> {
 // they are never swallowed. Trusting a device REQUIRES a fingerprint the user
 // confirmed out-of-band; the daemon re-checks it (see `trust_device`).
 
-/// Parse a pasted `LPDEV1-…` identity string and return its **fingerprint** so
+/// Parse a pasted `LPDEV2-…` identity string and return its **fingerprint** so
 /// the UI can show the user what to compare out-of-band before trusting.
 ///
 /// This is a **pure, public** computation (no daemon, no session, no secret) —
@@ -874,7 +874,7 @@ pub fn preview_fingerprint(identity_string: String) -> Result<String, String> {
         .map_err(|_| "invalid device identity string".to_string())
 }
 
-/// Export this device's public identity (id, `LPDEV1-…` string, fingerprint) so
+/// Export this device's public identity (id, `LPDEV2-…` string, fingerprint) so
 /// the user can hand it to another device. Nothing here is a secret.
 #[tauri::command]
 pub fn export_identity() -> Result<DeviceIdentityView, String> {
@@ -898,7 +898,7 @@ pub fn export_identity() -> Result<DeviceIdentityView, String> {
 /// Render **this device's** identity string as a QR code, returned as SVG
 /// markup (`docs/specs/device-pairing.md` §3).
 ///
-/// The QR encodes the `LPDEV1-…` string **verbatim** — byte-for-byte the value
+/// The QR encodes the `LPDEV2-…` string **verbatim** — byte-for-byte the value
 /// [`export_identity`] returns and the same one the peer's paste box accepts —
 /// so a scan and a paste converge on the identical
 /// [`trust_device`] path. The QR is a transport for the string; it introduces no
@@ -1431,7 +1431,7 @@ pub async fn nearby_connect(
 }
 
 /// The QR payload prefix for a listen address, so a scan can tell it apart
-/// from a device-identity QR (`LPDEV1-…`).
+/// from a device-identity QR (`LPDEV2-…`).
 pub const NEARBY_QR_PREFIX: &str = "LPNEAR1-";
 
 /// Render a listen address as a QR code for the other device to scan
@@ -1623,7 +1623,7 @@ mod tests {
         assert!(nearby_address_qr_svg("100.101.102.103".into()).is_ok());
         assert!(nearby_address_qr_svg("8.8.8.8:47823".into()).is_err());
         assert!(nearby_address_qr_svg("laptop.local".into()).is_err());
-        assert!(nearby_address_qr_svg("LPDEV1-abc".into()).is_err());
+        assert!(nearby_address_qr_svg("LPDEV2-abc".into()).is_err());
     }
 
     #[test]
@@ -1637,17 +1637,17 @@ mod tests {
     /// A real identity string must fit in a QR at the default EC level. This is
     /// the only failure mode `render_qr_svg` actually has (capacity), so pin it
     /// against a full-length payload rather than a toy one:
-    /// `LPDEV1-` + hex(device_id(16) + ed25519(32) + x25519(32) + crc(4)) = 175 B.
+    /// `LPDEV2-` + unpadded base64url of the 1,300-byte payload occupies 1,741 bytes.
     #[test]
     fn renders_a_qr_for_a_full_length_identity_string() {
-        let identity = format!("LPDEV1-{}", "ab".repeat(84));
+        let identity = format!("LPDEV2-{}", "a".repeat(1734));
         assert_eq!(
             identity.len(),
-            175,
+            1741,
             "payload must match the real wire length"
         );
 
-        let svg = super::render_qr_svg(&identity).expect("175 bytes is well inside QR capacity");
+        let svg = super::render_qr_svg(&identity).expect("hybrid identity fits in QR capacity");
 
         // The renderer prepends an XML prolog (`<?xml …?><svg …`), which is a
         // valid SVG document and fine inside the `data:` URI the UI builds.

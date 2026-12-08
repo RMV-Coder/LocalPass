@@ -26,31 +26,60 @@ fn only_shares_signed_by_a_pinned_device_are_adopted() {
     let ident_b = session_b.device_public_identity();
     // A and B trust each other (the fingerprint ceremony).
     session_a
-        .trust_peer_device(
+        .pin_peer(
             &ident_b.device_id,
             &ident_b.ed25519_pub,
             &ident_b.x25519_pub,
+            ident_b.hybrid_pub.as_ref(),
             Some("b"),
         )
         .unwrap();
     session_b
-        .trust_peer_device(
+        .pin_peer(
             &ident_a.device_id,
             &ident_a.ed25519_pub,
             &ident_a.x25519_pub,
+            ident_a.hybrid_pub.as_ref(),
             Some("a"),
         )
         .unwrap();
     // M only knows B's PUBLIC identity (public by design). B never trusts M.
     session_m
-        .trust_peer_device(
+        .pin_peer(
             &ident_b.device_id,
             &ident_b.ed25519_pub,
             &ident_b.x25519_pub,
+            ident_b.hybrid_pub.as_ref(),
             Some("victim"),
         )
         .unwrap();
 
+    // A pre-upgrade trust row can still identify historic operation authors.
+    // It must never authorize a new share, even when the old public keys match.
+    session_a
+        .trust_peer_device(
+            &ident_b.device_id,
+            &ident_b.ed25519_pub,
+            &ident_b.x25519_pub,
+            None,
+        )
+        .unwrap();
+    let legacy_peer = session_a.peer_device(&ident_b.device_id).unwrap().unwrap();
+    let probe_vault = session_a.create_vault("legacy-policy-check").unwrap();
+    assert!(
+        session_a
+            .share_vault_key_to_peer(&probe_vault, &legacy_peer)
+            .is_err()
+    );
+    session_a
+        .pin_peer(
+            &ident_b.device_id,
+            &ident_b.ed25519_pub,
+            &ident_b.x25519_pub,
+            ident_b.hybrid_pub.as_ref(),
+            None,
+        )
+        .unwrap();
     let root = tempfile::tempdir().unwrap();
     let root_str = root.path().to_string_lossy().to_string();
 
@@ -99,7 +128,7 @@ fn only_shares_signed_by_a_pinned_device_are_adopted() {
     let second = session_a.create_vault("second").unwrap();
     let peer_b = session_a.peer_device(&ident_b.device_id).unwrap().unwrap();
     let blob = session_a.share_vault_key_to_peer(&second, &peer_b).unwrap();
-    assert_eq!(&blob[..4], b"LPS2", "new shares are the signed format");
+    assert_eq!(&blob[..4], b"LPS3", "new shares are the signed format");
 
     // Old, unsigned format (the same sealed segments without magic, sender and
     // signature) is refused.
@@ -110,6 +139,14 @@ fn only_shares_signed_by_a_pinned_device_are_adopted() {
     assert!(
         matches!(err, Error::Invalid(msg) if msg.contains("unsigned")),
         "{err}"
+    );
+
+    let mut old_format = blob.clone();
+    old_format[..4].copy_from_slice(b"LPS2");
+    assert!(
+        session_b
+            .import_shared_vault_key(&second, &old_format)
+            .is_err()
     );
 
     // A flipped signature bit fails verification.

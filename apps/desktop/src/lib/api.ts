@@ -259,7 +259,7 @@ export function untrashItem(vault: string, id: string): Promise<void> {
 // daemon/engine; `shareVaultToDevice` only names a device id. Sync alarms
 // (quarantine/tamper) come back as strings for the UI to surface prominently.
 
-/** Parse a pasted LPDEV1 identity string and return its fingerprint, for the
+/** Parse a pasted LPDEV2 identity string and return its fingerprint, for the
  *  user to compare out-of-band before trusting. Display-only and PUBLIC — the
  *  daemon re-checks the fingerprint when trusting, so this cannot widen trust.
  *  Rejects for a malformed string. */
@@ -267,14 +267,14 @@ export function previewFingerprint(identityString: string): Promise<string> {
   return invoke<string>("preview_fingerprint", { identityString });
 }
 
-/** This device's public identity (id, LPDEV1 string, fingerprint) to hand to
+/** This device's public identity (id, LPDEV2 string, fingerprint) to hand to
  *  another device. Nothing here is a secret. */
 export function exportIdentity(): Promise<DeviceIdentityView> {
   return invoke<DeviceIdentityView>("export_identity");
 }
 
 /** This device's identity string rendered as a QR code, as SVG markup.
- *  Encodes the same public `LPDEV1-…` value `exportIdentity` returns — a
+ *  Encodes the same public `LPDEV2-…` value `exportIdentity` returns — a
  *  transport for it, not a new trust path: a peer that scans it must still
  *  compare the fingerprint before trusting. Generated in Rust (the webview
  *  renders, it does not compute). */

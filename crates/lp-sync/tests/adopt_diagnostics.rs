@@ -26,7 +26,13 @@ fn an_empty_adopt_explains_what_the_folder_holds() {
         (&session_c, &ident_a),
     ] {
         session
-            .trust_peer_device(&peer.device_id, &peer.ed25519_pub, &peer.x25519_pub, None)
+            .pin_peer(
+                &peer.device_id,
+                &peer.ed25519_pub,
+                &peer.x25519_pub,
+                peer.hybrid_pub.as_ref(),
+                None,
+            )
             .unwrap();
     }
 

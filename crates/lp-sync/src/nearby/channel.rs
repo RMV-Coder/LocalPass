@@ -19,7 +19,7 @@ use crate::error::{Error, Refusal, Result};
 
 /// The Noise prologue: both sides must use the same bytes, so it carries the
 /// protocol version (`lan-transport.md` §4.1).
-pub const PROLOGUE: &[u8] = b"localpass/v1/lan-sync/1";
+pub const PROLOGUE: &[u8] = b"localpass/v2/lan-sync/hybridXX-768";
 
 /// The identity proof carried in handshake messages 2 and 3:
 /// `device_id (16) || signature (64)`.
@@ -213,6 +213,9 @@ fn verify_proof(
     let Some(peer) = session.peer_device(&device_id)? else {
         return Err(Error::Refused(Refusal::UntrustedPeer));
     };
+    if peer.hybrid_pub.is_none() {
+        return Err(Error::Refused(Refusal::UntrustedPeer));
+    }
     if expected_peer.is_some_and(|e| e != device_id) {
         return Err(Error::Refused(Refusal::UnexpectedPeer));
     }
@@ -283,6 +286,9 @@ pub(super) fn handshake<S: Stream, L: Local>(
             let mine = local.with_session(|s| make_proof(s, ROLE_INITIATOR, &h2, &me))?;
             // -> s, se + initiator proof
             write_handshake(stream, &mut hs, &mine, deadline)?;
+            if !read_handshake(stream, &mut hs, deadline)?.is_empty() {
+                return Err(Error::Refused(Refusal::HandshakeFailed));
+            }
             Ok((hs.into_transport().map_err(crypto)?, peer))
         }
         Role::Responder => {
@@ -306,6 +312,7 @@ pub(super) fn handshake<S: Stream, L: Local>(
             let peer = local.with_session(|s| {
                 verify_proof(s, &proof, ROLE_INITIATOR, &h2, &rs, expected_peer)
             })?;
+            write_handshake(stream, &mut hs, &[], deadline)?;
             Ok((hs.into_transport().map_err(crypto)?, peer))
         }
     }
@@ -451,8 +458,14 @@ mod tests {
 
     fn pin(a: &Session, b: &Session) {
         let id = b.device_public_identity();
-        a.trust_peer_device(&id.device_id, &id.ed25519_pub, &id.x25519_pub, Some("peer"))
-            .unwrap();
+        a.pin_peer(
+            &id.device_id,
+            &id.ed25519_pub,
+            &id.x25519_pub,
+            id.hybrid_pub.as_ref(),
+            Some("peer"),
+        )
+        .unwrap();
     }
 
     fn pair() -> (TcpStream, TcpStream) {
@@ -468,6 +481,19 @@ mod tests {
             handshake_timeout: Duration::from_millis(1500),
             record_timeout: Duration::from_millis(1500),
         }
+    }
+
+    #[test]
+    fn classical_handshake_fails_before_identity_disclosure() {
+        let (_dir, session) = account();
+        let (mut client, mut server) = pair();
+        let deadline = Instant::now() + fast().handshake_timeout;
+        // A v1 XX initiator sends one 32-byte ephemeral public key.
+        write_noise_frame(&mut client, &[3; 32], deadline, "legacy handshake").unwrap();
+        assert!(matches!(
+            handshake(&mut server, Role::Responder, &session, None, &fast()),
+            Err(Error::Refused(Refusal::HandshakeFailed))
+        ));
     }
 
     /// Two mutually pinned devices: an established channel pair.
@@ -584,9 +610,9 @@ mod tests {
             let (mut down, _) = front.accept().unwrap();
             let mut up = TcpStream::connect(back_addr).unwrap();
             let deadline = Instant::now() + Duration::from_secs(5);
-            // Relay msg 1 (I->R), msg 2 (R->I) and msg 3 (I->R) untouched, then
+            // Relay the four hybrid handshake messages untouched, then
             // flip one bit of the initiator's first transport record.
-            for (i, to_responder) in [true, false, true, true].into_iter().enumerate() {
+            for (i, to_responder) in [true, false, true, false, true].into_iter().enumerate() {
                 let (from, to) = if to_responder {
                     (&mut down, &mut up)
                 } else {
@@ -595,7 +621,7 @@ mod tests {
                 let mut frame = read_noise_frame(from, MAX_NOISE_MESSAGE_LEN, deadline, "proxy")
                     .unwrap()
                     .unwrap();
-                if i == 3 {
+                if i == 4 {
                     frame[0] ^= 0x01;
                 }
                 write_noise_frame(to, &frame, deadline, "proxy").unwrap();

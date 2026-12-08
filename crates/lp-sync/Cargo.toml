@@ -9,6 +9,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+data-encoding = "2"
 # --- The storage core we drive. lp-sync verifies + merges foreign ops through
 # --- lp-vault's additive foreign-op API (crates/lp-vault/src/foreign.rs) so the
 # --- op log, materialized state, and encrypted index stay consistent in one

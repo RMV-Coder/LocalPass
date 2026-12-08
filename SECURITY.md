@@ -156,7 +156,7 @@ consumes it. Constructions are deliberately boring and standard (PRD §5.1).
 | **Argon2id** | `lp-crypto` (`argon2`) | Password KDF: stretches the master password (memory-hard) before key derivation. |
 | **HKDF-SHA-256** | `lp-crypto` (`hkdf`, `sha2`) | Key mixing / subkey derivation: combines the Argon2id output with the Secret Key into the MUK, and derives the IndexKey; every label is domain-separated under `localpass/v1/`. |
 | **XChaCha20-Poly1305** | `lp-crypto` (`chacha20poly1305`) | Symmetric AEAD: encrypts every at-rest and in-transit payload as an Envelope v1 (`0x01 ‖ 24-byte nonce ‖ ciphertext+tag`); 192-bit random nonces are safe at scale. |
-| **X25519** | `lp-crypto` (`x25519-dalek`) | Asymmetric key agreement: age-style sealing of keys/payloads to a recipient device's public key (for cross-device key transport); low-order points are rejected. |
+| **X25519 (legacy sealing)** | `lp-crypto` (`x25519-dalek`) | Asymmetric key agreement: age-style sealing of keys/payloads to a recipient device's public key (for cross-device key transport); low-order points are rejected. |
 | **Ed25519** | `lp-crypto` (`ed25519-dalek`) | Signatures: signs each sync operation (device authorship / non-repudiation) and is the SSH-key trust-anchor algorithm; reserved for membership + release signing. |
 | **BLAKE3** | `lp-crypto` (`blake3`) | Integrity hashing: the per-device sync-log hash chain (`prev_hash`) and content-addressing; **not** a KDF. |
 | **HMAC-SHA-1** | `lp-crypto` (`hmac`, `sha1`) | **TOTP only** (RFC 6238 / authenticator-app interop). SHA-1 is confined to the `totp` module and must never be used for general hashing, KDF, or signatures anywhere else. |
@@ -226,12 +226,18 @@ extraction advisories are not in the desktop build at all.
 
 ## Post-quantum status
 
-Vault records use symmetric XChaCha20-Poly1305. Recipient sealing uses
-X25519, nearby synchronization uses classical Noise XX, and device proofs
-use Ed25519. Recorded key exchanges may expose transported secrets to a
-future cryptographically capable quantum computer. Updating the SSH RSA
-implementation does not change these properties. Migration is tracked in
-[issue #71](https://github.com/RMV-Coder/LocalPass/issues/71).
+The candidate in [issue #71](https://github.com/RMV-Coder/LocalPass/issues/71)
+uses X-Wing hybrid recipient encryption for new vault key shares and hybrid
+Noise XX for nearby sync. Both peers must upgrade and confirm their new
+fingerprints. Existing local vault records retain their symmetric encryption.
+Device and operation signatures use Ed25519. SSH authentication uses Ed25519
+or RSA. A future quantum adversary capable of forging those signatures is
+outside this migration's confidentiality claim.
+
+The original shares and copies of previously distributed vault keys can
+still expose historical data. Re-pairing peers cannot erase those copies.
+This candidate has not received independent protocol review. See the
+[protocol and review scope](docs/specs/hybrid-device-transfers.md).
 
 ## External audit status
 

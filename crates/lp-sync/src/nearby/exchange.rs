@@ -22,8 +22,8 @@ use crate::engine;
 use crate::error::{Error, Result};
 use crate::wire;
 
-/// The `LPS2` share-blob magic (`sync-protocol.md` §7.1).
-const SHARE_MAGIC: &[u8; 4] = b"LPS2";
+/// The `LPS3` share-blob magic (`sync-protocol.md` §7.1).
+use lp_vault::account::SHARE_BLOB_MAGIC as SHARE_MAGIC;
 
 /// Run one nearby-sync session over an already-connected `stream`, as `role`:
 /// [`handshake`], then [`Linked::exchange`].
@@ -220,7 +220,7 @@ fn round<S: Stream>(
 
 // --- Round 1: shares --------------------------------------------------------
 
-/// Seal each requested vault's key to the authenticated peer (`LPS2`, signed by
+/// Seal each requested vault's key to the authenticated peer (`LPS3`, signed by
 /// this device).
 pub(crate) fn build_shares(
     session: &Session,
@@ -553,8 +553,14 @@ mod tests {
 
     fn pin(a: &Session, b: &Session) -> PeerDevice {
         let id = b.device_public_identity();
-        a.trust_peer_device(&id.device_id, &id.ed25519_pub, &id.x25519_pub, None)
-            .unwrap();
+        a.pin_peer(
+            &id.device_id,
+            &id.ed25519_pub,
+            &id.x25519_pub,
+            id.hybrid_pub.as_ref(),
+            None,
+        )
+        .unwrap();
         a.peer_device(&id.device_id).unwrap().unwrap()
     }
 
@@ -569,7 +575,7 @@ mod tests {
         }
     }
 
-    /// A genuine LPS2 share relayed by a different device than its signer is
+    /// A genuine LPS3 share relayed by a different device than its signer is
     /// refused, even though the signer is pinned (`lan-transport.md` §6.6).
     #[test]
     fn a_share_signed_by_anyone_but_the_connected_peer_is_refused() {

@@ -89,10 +89,11 @@ fn trust(
     }
 
     session
-        .trust_peer_device(
+        .pin_peer(
             &identity.device_id,
             &identity.ed25519_pub,
             &identity.x25519_pub,
+            identity.hybrid_pub.as_ref(),
             label,
         )
         .map_err(crate::error::map_vault_error)?;

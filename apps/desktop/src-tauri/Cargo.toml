@@ -68,7 +68,7 @@ lp-daemon = { path = "../../../crates/lp-daemon" }
 # --- vault operation is reached through it. ---
 lp-vault = { path = "../../../crates/lp-vault" }
 # --- The sync engine's device-identity parsing (public keys only). Used ONLY by
-# --- the `preview_fingerprint` command, which parses a pasted LPDEV1 string and
+# --- the `preview_fingerprint` command, which parses a pasted LPDEV2 string and
 # --- returns its fingerprint for the user to compare — a PUBLIC value, no
 # --- session/secret involved. Keeping the fingerprint algorithm in lp-sync (one
 # --- place) rather than reimplementing BLAKE3 in the webview avoids a JS crypto

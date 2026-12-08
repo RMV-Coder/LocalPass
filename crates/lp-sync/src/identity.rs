@@ -4,11 +4,11 @@
 //! A device advertises its trust anchor as a compact, self-describing string:
 //!
 //! ```text
-//! LPDEV1-<hex(device_id(16) || ed25519_pub(32) || x25519_pub(32) || crc(4))>
+//! LPDEV2-<base64url(device_id || ed25519_pub || x25519_pub || hybrid_pub || crc32)>
 //! ```
 //!
 //! The trailing CRC-32 catches typos on manual re-entry. The **fingerprint** is
-//! a short BLAKE3 digest of the two public keys, rendered as
+//! a short BLAKE3 digest of the authenticated identity fields, rendered as
 //! `xxxx-xxxx-xxxx-xxxx` hex groups — the value a user compares out-of-band
 //! before trusting (`localpass device trust <id> --fingerprint <fp>`).
 //!
@@ -23,10 +23,10 @@ use lp_vault::ids::{DeviceId, Id};
 use crate::error::{Error, Result};
 
 /// The identity-string version prefix.
-const PREFIX: &str = "LPDEV1-";
+const PREFIX: &str = "LPDEV2-";
 
 /// Bytes of the identity payload before the CRC: `device_id || ed || x`.
-const PAYLOAD_LEN: usize = 16 + 32 + 32;
+const PAYLOAD_LEN: usize = 16 + 32 + 32 + lp_crypto::pq::PUBLIC_BYTES;
 
 /// A parsed device identity (the trust anchor a peer pins; sync-protocol.md §6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,6 +37,8 @@ pub struct DeviceIdentity {
     pub ed25519_pub: [u8; 32],
     /// X25519 sealing public key (key-share recipient).
     pub x25519_pub: [u8; 32],
+    /// Hybrid recipient bound by the out-of-band fingerprint.
+    pub hybrid_pub: Option<[u8; lp_crypto::pq::PUBLIC_BYTES]>,
 }
 
 impl From<DeviceIdentityInfo> for DeviceIdentity {
@@ -45,21 +47,32 @@ impl From<DeviceIdentityInfo> for DeviceIdentity {
             device_id: i.device_id,
             ed25519_pub: i.ed25519_pub,
             x25519_pub: i.x25519_pub,
+            hybrid_pub: i.hybrid_pub,
         }
     }
 }
 
 impl DeviceIdentity {
-    /// Render the compact, CRC-checked identity string (`LPDEV1-…`).
+    /// Render the versioned, CRC-checked public identity.
     #[must_use]
     pub fn to_export_string(&self) -> String {
         let mut payload = Vec::with_capacity(PAYLOAD_LEN + 4);
         payload.extend_from_slice(self.device_id.as_bytes());
         payload.extend_from_slice(&self.ed25519_pub);
         payload.extend_from_slice(&self.x25519_pub);
+        if let Some(key) = &self.hybrid_pub {
+            payload.extend_from_slice(key);
+        }
         let crc = crc32(&payload);
         payload.extend_from_slice(&crc.to_be_bytes());
-        format!("{PREFIX}{}", to_hex(&payload))
+        if self.hybrid_pub.is_some() {
+            format!(
+                "{PREFIX}{}",
+                data_encoding::BASE64URL_NOPAD.encode(&payload)
+            )
+        } else {
+            format!("LPDEV1-{}", to_hex(&payload))
+        }
     }
 
     /// Parse an identity string produced by [`to_export_string`](Self::to_export_string),
@@ -67,14 +80,19 @@ impl DeviceIdentity {
     ///
     /// # Errors
     ///
-    /// [`Error::Invalid`] on a wrong prefix, non-hex body, wrong length, or a
+    /// [`Error::Invalid`] on a wrong prefix, invalid encoding, wrong length, or a
     /// failed CRC (a mistyped character).
     pub fn from_export_string(s: &str) -> Result<Self> {
         let s = s.trim();
         let body = s
             .strip_prefix(PREFIX)
-            .ok_or(Error::Invalid("identity string missing LPDEV1 prefix"))?;
-        let bytes = from_hex(body).ok_or(Error::Invalid("identity string is not valid hex"))?;
+            .ok_or(Error::Invalid("upgrade and pair both devices using LPDEV2"))?;
+        if body.len() != data_encoding::BASE64URL_NOPAD.encode_len(PAYLOAD_LEN + 4) {
+            return Err(Error::Invalid("invalid identity length"));
+        }
+        let bytes = data_encoding::BASE64URL_NOPAD
+            .decode(body.as_bytes())
+            .map_err(|_| Error::Invalid("invalid identity encoding"))?;
         if bytes.len() != PAYLOAD_LEN + 4 {
             return Err(Error::Invalid("identity string has the wrong length"));
         }
@@ -92,11 +110,16 @@ impl DeviceIdentity {
             device_id,
             ed25519_pub,
             x25519_pub,
+            hybrid_pub: Some(
+                payload[80..]
+                    .try_into()
+                    .map_err(|_| Error::Invalid("invalid hybrid key length"))?,
+            ),
         })
     }
 
     /// The out-of-band comparison fingerprint: a BLAKE3 digest of
-    /// `"localpass/v1/device-fpr" || ed25519_pub || x25519_pub`, rendered as
+    /// `"localpass/v2/device-fpr" || device_id || ed25519_pub || x25519_pub || hybrid_pub`, rendered as
     /// four dash-separated 4-hex-digit groups (`xxxx-xxxx-xxxx-xxxx`).
     ///
     /// Binding both public keys means an attacker cannot swap either key without
@@ -104,9 +127,19 @@ impl DeviceIdentity {
     #[must_use]
     pub fn fingerprint(&self) -> String {
         let mut input = Vec::with_capacity(24 + 64);
-        input.extend_from_slice(b"localpass/v1/device-fpr");
+        input.extend_from_slice(if self.hybrid_pub.is_some() {
+            b"localpass/v2/device-fpr"
+        } else {
+            b"localpass/v1/device-fpr"
+        });
+        if self.hybrid_pub.is_some() {
+            input.extend_from_slice(self.device_id.as_bytes());
+        }
         input.extend_from_slice(&self.ed25519_pub);
         input.extend_from_slice(&self.x25519_pub);
+        if let Some(key) = &self.hybrid_pub {
+            input.extend_from_slice(key);
+        }
         let digest = blake3_256(&input);
         // First 8 bytes → four 16-bit groups of hex.
         let mut groups = Vec::with_capacity(4);
@@ -141,23 +174,6 @@ fn to_hex(bytes: &[u8]) -> String {
     s
 }
 
-/// Decode lowercase/uppercase hex, ignoring dashes; `None` on any bad char or
-/// an odd length.
-fn from_hex(s: &str) -> Option<Vec<u8>> {
-    let clean: Vec<char> = s.chars().filter(|c| *c != '-').collect();
-    if !clean.len().is_multiple_of(2) {
-        return None;
-    }
-    let mut out = Vec::with_capacity(clean.len() / 2);
-    let mut iter = clean.chunks(2);
-    for pair in &mut iter {
-        let hi = pair[0].to_digit(16)?;
-        let lo = pair[1].to_digit(16)?;
-        out.push((hi * 16 + lo) as u8);
-    }
-    Some(out)
-}
-
 /// A small, dependency-free CRC-32 (IEEE 802.3 polynomial) for the identity
 /// string's typo check. Not a security control — the trust decision rests on
 /// the out-of-band fingerprint comparison.
@@ -184,6 +200,7 @@ mod tests {
             device_id: Id::from_bytes([0x11; 16]),
             ed25519_pub: [0x22; 32],
             x25519_pub: [0x33; 32],
+            hybrid_pub: Some([0x44; lp_crypto::pq::PUBLIC_BYTES]),
         }
     }
 
@@ -191,7 +208,7 @@ mod tests {
     fn export_string_roundtrips() {
         let id = sample();
         let s = id.to_export_string();
-        assert!(s.starts_with("LPDEV1-"));
+        assert!(s.starts_with("LPDEV2-"));
         let back = DeviceIdentity::from_export_string(&s).unwrap();
         assert_eq!(back, id);
     }
@@ -225,6 +242,12 @@ mod tests {
         let mut b = a;
         b.ed25519_pub[0] ^= 0xFF;
         assert_ne!(a.fingerprint(), b.fingerprint());
+        let mut c = a;
+        c.hybrid_pub.as_mut().unwrap()[0] ^= 1;
+        assert_ne!(a.fingerprint(), c.fingerprint());
+        let mut legacy = a;
+        legacy.hybrid_pub = None;
+        assert!(DeviceIdentity::from_export_string(&legacy.to_export_string()).is_err());
     }
 
     #[test]
