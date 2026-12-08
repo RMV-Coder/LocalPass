@@ -95,3 +95,25 @@ pub fn seal(recipient: &[u8], plaintext: &[u8], aad: &[u8]) -> Result<Vec<u8>> {
 pub fn seal_key(recipient: &[u8], key: &SymmetricKey, aad: &[u8]) -> Result<Vec<u8>> {
     seal(recipient, key.as_bytes(), aad)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opens_independent_go_hpke_vault_key_segment() {
+        // Produced with Go 1.27.4 crypto/hpke, MLKEM768X25519, HKDFSHA256
+        // and ChaCha20Poly1305. All fixture inputs are public test values.
+        let account = AccountKey::from_inner(SymmetricKey::from_bytes([0x42; 32]));
+        let recipient = DeviceRecipient::derive(&account, &[0; 16]).unwrap();
+        let aad = b"localpass/v1/share/vault-key|00000000000000000000000000000001|00000000000000000000000000000000";
+        let blob = include_bytes!("../tests/vectors/lps3-go-hpke.bin");
+        assert_eq!(
+            recipient.open_key(blob, aad).unwrap().as_bytes(),
+            &[0x17; 32]
+        );
+        assert!(recipient.open_key(blob, b"different context").is_err());
+        let other = DeviceRecipient::derive(&account, &[1; 16]).unwrap();
+        assert!(other.open_key(blob, aad).is_err());
+    }
+}
